@@ -381,6 +381,11 @@ export class Evaluator {
 
           let hook = this.importer.getExport(value[1]);
           if (!hook) {
+            // This might be an old export that we forgot about (e.g. because of hibernation).
+            // We should throw a specific error that the importer can recognize.
+            // However, we are just an Evaluator here. We should probably let the importer handle it.
+            // Actually, `getExport` returning `undefined` is already the signal.
+            // If we throw here, it's a deserialization error.
             throw new Error(`no such entry on exports table: ${value[1]}`);
           }
 

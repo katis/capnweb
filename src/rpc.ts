@@ -2,8 +2,15 @@
 // Licensed under the MIT license found in the LICENSE.txt file or at:
 //     https://opensource.org/license/mit
 
-import { StubHook, RpcPayload, RpcStub, PropertyPath, PayloadStubHook, ErrorStubHook, RpcTarget, unwrapStubAndPath } from "./core.js";
-import { Devaluator, Evaluator, ExportId, ImportId, Exporter, Importer, serialize } from "./serialize.js";
+import { StubHook, RpcPayload, RpcStub, PropertyPath, PayloadStubHook, ErrorStubHook, unwrapStubAndPath } from "./core.js";
+import { Devaluator, Evaluator, ExportId, ImportId, Exporter, Importer } from "./serialize.js";
+
+export interface SerializedRpcSession {
+  nextExportId: number;
+  exports: Array<{id: ExportId, refcount: number}>;
+  imports: Array<{id: ImportId, remoteRefcount: number}>;
+  exportsLength: number;
+}
 
 /**
  * Interface for an RPC transport, which is a simple bidirectional message stream. Implement this
@@ -155,6 +162,7 @@ class ImportTableEntry {
     if (this.remoteRefcount > 0) {
       this.session.sendRelease(this.importId, this.remoteRefcount);
       this.remoteRefcount = 0;
+      this.session.notifyStateChange();
     }
   }
 };
@@ -298,9 +306,25 @@ export type RpcSessionOptions = {
    * to serialize the error with the stack omitted.
    */
   onSendError?: (error: Error) => Error | void;
+
+  /**
+   * If restoring a session from a serialized state (e.g. after hibernation), provide the state here.
+   */
+  restoredState?: SerializedRpcSession;
+
+  /**
+   * If provided, this function will be called whenever the session's state changes in a way that
+   * would affect its serialized representation. The application should use this to periodically
+   * save the state to persistent storage.
+   *
+   * Note that this callback may be called very frequently. The application should probably debounce
+   * writes to storage.
+   */
+  onStateChange?: (state: SerializedRpcSession) => void;
 };
 
 class RpcSessionImpl implements Importer, Exporter {
+
   private exports: Array<ExportTableEntry> = [];
   private reverseExports: Map<StubHook, ExportId> = new Map();
   private imports: Array<ImportTableEntry> = [];
@@ -322,15 +346,48 @@ class RpcSessionImpl implements Importer, Exporter {
   // may be deleted from the middle (hence leaving the array sparse).
   onBrokenCallbacks: ((error: any) => void)[] = [];
 
+  notifyStateChange() {
+    if (this.options.onStateChange) {
+      this.options.onStateChange(this.serialize());
+    }
+  }
+
   constructor(private transport: RpcTransport, mainHook: StubHook,
       private options: RpcSessionOptions) {
-    // Export zero is automatically the bootstrap object.
-    this.exports.push({hook: mainHook, refcount: 1});
+    let restoredState = options.restoredState;
+    if (restoredState) {
+      this.nextExportId = restoredState.nextExportId;
 
-    // Import zero is the other side's bootstrap object.
-    this.imports.push(new ImportTableEntry(this, 0, false));
+      // Restore exports.
+      for (let {id, refcount} of restoredState.exports) {
+        let hook: StubHook;
+        if (id === 0) {
+          // Export zero is the main object.
+          hook = mainHook;
+        } else {
+          // Other exports are lost.
+          hook = new ErrorStubHook(new Error("This object was lost during hibernation."));
+        }
+        this.exports[id] = { hook, refcount };
+        this.reverseExports.set(hook, id);
+      }
+      this.exports.length = restoredState.exportsLength;
 
-    let rejectFunc: (error: any) => void;;
+      // Restore imports.
+      for (let {id, remoteRefcount} of restoredState.imports) {
+        let entry = new ImportTableEntry(this, id, false);
+        entry.remoteRefcount = remoteRefcount;
+        this.imports[id] = entry;
+      }
+    } else {
+      // Export zero is automatically the bootstrap object.
+      this.exports.push({hook: mainHook, refcount: 1});
+
+      // Import zero is the other side's bootstrap object.
+      this.imports.push(new ImportTableEntry(this, 0, false));
+    }
+
+    let rejectFunc: (error: any) => void;
     let abortPromise = new Promise<never>((resolve, reject) => { rejectFunc = reject; });
     this.cancelReadLoop = rejectFunc!;
 
@@ -351,17 +408,21 @@ class RpcSessionImpl implements Importer, Exporter {
   exportStub(hook: StubHook): ExportId {
     if (this.abortReason) throw this.abortReason;
 
-    let existingExportId = this.reverseExports.get(hook);
+      let existingExportId = this.reverseExports.get(hook);
     if (existingExportId !== undefined) {
       ++this.exports[existingExportId].refcount;
+      this.notifyStateChange();
       return existingExportId;
     } else {
       let exportId = this.nextExportId--;
       this.exports[exportId] = { hook, refcount: 1 };
       this.reverseExports.set(hook, exportId);
       // TODO: Use onBroken().
+      this.notifyStateChange();
       return exportId;
     }
+
+
   }
 
   exportPromise(hook: StubHook): ExportId {
@@ -374,6 +435,7 @@ class RpcSessionImpl implements Importer, Exporter {
 
     // Automatically start resolving any promises we send.
     this.ensureResolvingExport(exportId);
+    this.notifyStateChange();
     return exportId;
   }
 
@@ -397,6 +459,7 @@ class RpcSessionImpl implements Importer, Exporter {
       this.reverseExports.delete(entry.hook);
       entry.hook.dispose();
     }
+    this.notifyStateChange();
   }
 
   onSendError(error: Error): Error | void {
@@ -482,6 +545,7 @@ class RpcSessionImpl implements Importer, Exporter {
     if (!entry) {
       entry = new ImportTableEntry(this, idx, false);
       this.imports[idx] = entry;
+      this.notifyStateChange();
     }
     return new RpcImportHook(/*isPromise=*/false, entry);
   }
@@ -498,6 +562,7 @@ class RpcSessionImpl implements Importer, Exporter {
     // Create an already-pulling hook.
     let entry = new ImportTableEntry(this, idx, true);
     this.imports[idx] = entry;
+    this.notifyStateChange();
     return new RpcImportHook(/*isPromise=*/true, entry);
   }
 
@@ -545,6 +610,7 @@ class RpcSessionImpl implements Importer, Exporter {
 
     let entry = new ImportTableEntry(this, this.imports.length, false);
     this.imports.push(entry);
+    this.notifyStateChange();
     return new RpcImportHook(/*isPromise=*/true, entry);
   }
 
@@ -572,6 +638,7 @@ class RpcSessionImpl implements Importer, Exporter {
 
     let entry = new ImportTableEntry(this, this.imports.length, false);
     this.imports.push(entry);
+    this.notifyStateChange();
     return new RpcImportHook(/*isPromise=*/true, entry);
   }
 
@@ -586,6 +653,7 @@ class RpcSessionImpl implements Importer, Exporter {
 
     this.send(["release", id, remoteRefcount]);
     delete this.imports[id];
+    this.notifyStateChange();
   }
 
   abort(error: any, trySendAbortMessage: boolean = true) {
@@ -749,6 +817,30 @@ class RpcSessionImpl implements Importer, Exporter {
     }
     return result;
   }
+
+  serialize(): SerializedRpcSession {
+    let exports: Array<{id: ExportId, refcount: number}> = [];
+    for (let i in this.exports) {
+      let id = Number(i);
+      exports.push({id, refcount: this.exports[i].refcount});
+    }
+
+    let imports: Array<{id: ImportId, remoteRefcount: number}> = [];
+    for (let i in this.imports) {
+      let id = Number(i);
+      let entry = this.imports[i];
+      if (entry.remoteRefcount > 0) {
+        imports.push({id, remoteRefcount: entry.remoteRefcount});
+      }
+    }
+
+    return {
+      nextExportId: this.nextExportId,
+      exports,
+      imports,
+      exportsLength: this.exports.length,
+    };
+  }
 }
 
 // Public interface that wraps RpcSession and hides private implementation details (even from
@@ -778,5 +870,9 @@ export class RpcSession {
 
   drain(): Promise<void> {
     return this.#session.drain();
+  }
+
+  serialize(): SerializedRpcSession {
+    return this.#session.serialize();
   }
 }

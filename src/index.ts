@@ -4,7 +4,7 @@
 
 import { RpcTarget as RpcTargetImpl, RpcStub as RpcStubImpl, RpcPromise as RpcPromiseImpl } from "./core.js";
 import { serialize, deserialize } from "./serialize.js";
-import { RpcTransport, RpcSession as RpcSessionImpl, RpcSessionOptions } from "./rpc.js";
+import { RpcTransport, RpcSession as RpcSessionImpl, RpcSessionOptions, SerializedRpcSession } from "./rpc.js";
 import { RpcTargetBranded, RpcCompatible, Stub, Stubify, __RPC_TARGET_BRAND } from "./types.js";
 import { newWebSocketRpcSession as newWebSocketRpcSessionImpl,
          newWorkersWebSocketRpcResponse } from "./websocket.js";
@@ -18,7 +18,7 @@ forceInitMap();
 // Re-export public API types.
 export { serialize, deserialize, newWorkersWebSocketRpcResponse, newHttpBatchRpcResponse,
          nodeHttpBatchRpcResponse };
-export type { RpcTransport, RpcSessionOptions, RpcCompatible };
+export type { RpcTransport, RpcSessionOptions, RpcCompatible, SerializedRpcSession };
 
 // Hack the type system to make RpcStub's types work nicely!
 /**
@@ -71,6 +71,8 @@ export interface RpcSession<T extends RpcCompatible<T> = undefined> {
   // Waits until the peer is not waiting on any more promise resolutions from us. This is useful
   // in particular to decide when a batch is complete.
   drain(): Promise<void>;
+
+  serialize(): SerializedRpcSession;
 }
 export const RpcSession: {
   new <T extends RpcCompatible<T> = undefined>(
